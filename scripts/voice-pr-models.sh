@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+profile=scripts/voice-packaged-profile
+mkdir -p "$profile"/{models/dpdfnet,models/sidon,recordings,appdata,localappdata}
+curl -fLsS --retry 4 -o "$profile/models/dpdfnet/dpdfnet2_48khz_hr.onnx" "https://huggingface.co/AudioSRonnx/dpdfnet/resolve/e1b60686e2d6c7bdf2376bef189c670755d94a2c/dpdfnet2_48khz_hr.onnx"
+if [[ "$(node -p 'process.platform + process.arch')" != win32arm64 ]]; then
+  curl -fLsS --retry 4 -o "$profile/models/sidon/sidon-v0.1-q8_0.gguf" "https://huggingface.co/cstr/Sidon-GGUF/resolve/c4003fa18e69df2b7baa5aa6c7d32c2d6b47da5b/sidon-v0.1-q8_0.gguf"
+fi
+"$1" -hide_banner -loglevel error -y \
+  -f lavfi -i 'color=c=gray:s=640x360:r=24' \
+  -f lavfi -i 'sine=frequency=240:sample_rate=48000' \
+  -t 9 -c:v mpeg4 -c:a aac "$profile/recordings/voice-fixture.mp4"
