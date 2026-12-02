@@ -61,7 +61,12 @@ const { expect } = require("@playwright/test");
       });
       return result.data.document.assets[0];
     }, projectId);
-    await editor.getByRole("button", { name: /audio settings|audio|áudio/i }).filter({ has: editor.locator("svg.lucide-audio-lines") }).first().press("Space");
+    const openAudioInspector = async () => {
+      const button = editor.getByRole("button", { name: /^(audio settings|audio|áudio)$/i }).filter({ has: editor.locator("svg.lucide-audio-lines") }).first();
+      await expect(button).toBeVisible({ timeout: 25000 });
+      if ((await button.getAttribute("aria-pressed")) !== "true") await button.evaluate(node => node.click());
+    };
+    await openAudioInspector();
     const group = editor.getByRole("group", { name: /^(noise reduction|redução de ruído)$/i }).first();
     const toggle = group.getByRole("button", { name: /^(noise reduction|redução de ruído)$/i });
     const noise = group.getByRole("button", { name: /^(noise only|só ruído)$/i });
@@ -103,7 +108,7 @@ const { expect } = require("@playwright/test");
     await expect(editor.locator("video").first()).toHaveAttribute("src",/treated\.mp4/, {timeout:20000});
     expect((await asset()).voiceTreatment.path).toBe(path);
     if (!await toggle.isVisible()) {
-      await editor.getByRole("button", { name: /audio settings|audio|áudio/i }).filter({ has: editor.locator("svg.lucide-audio-lines") }).first().press("Space");
+      await openAudioInspector();
     }
     await expect(toggle).toHaveAttribute("aria-pressed","true");
     await toggle.press("Space");
