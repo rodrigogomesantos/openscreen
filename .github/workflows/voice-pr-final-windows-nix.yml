@@ -1,0 +1,216 @@
+name: Voice treatment final Windows and Nix validation
+on:
+  push:
+    branches: [ci/voice-treatment-pre-pr]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build-windows:
+    name: Windows ${{ matrix.arch }} installer
+    # Each arch builds NATIVELY, like the macOS job below. On an x64 runner every step
+    # that keys off the host — fetch-ffmpeg (which also runs the binary it downloads to
+    # verify the licence), fetch-onnxruntime, the compositor's cargo build — produced x64
+    # output for the arm64 package, and before-pack then refused it. On windows-11-arm
+    # `process.arch` is arm64 and the same steps that build the arm64 installer on a
+    # Snapdragon desktop run unchanged.
+    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: ./.github/actions/setup
+
+      - name: Ensure MSVC ARM64 build tools
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $installPath = & $vswhere -latest -products * -property installationPath
+          $hasArm64 = & $vswhere -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 `
+            -property installationPath
+          if (-not $hasArm64) {
+            Write-Host "Installing MSVC ARM64 build tools component..."
+            $installer = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vs_installer.exe"
+            & $installer modify --installPath "$installPath" `
+              --add Microsoft.VisualStudio.Component.VC.Tools.ARM64 `
+              --quiet --norestart --wait
+          } else {
+            Write-Host "MSVC ARM64 build tools already present."
+          }
+
+      # Everything below resolves its target from the host. Should this job ever land on an
+      # x64 runner again, fail here rather than after a full build that before-pack rejects.
+      - name: Check the runner architecture
+        shell: bash
+        run: |
+          HOST="$(node -p process.arch)"
+          [ "$HOST" = "${{ matrix.arch }}" ] \
+            || { echo "::error::the ${{ matrix.arch }} installer must build on a ${{ matrix.arch }} runner, got $HOST"; exit 1; }
+
+      # STT is the bundled whisper-stt-server (whisper.cpp with native DTW token
+      # timestamps); no model is fetched here. The binary is built by
+      # build-whisper-stt.yml and staged below, from the run built from this
+      # commit's helper sources — without that step the installer ships without
+      # speech-to-text. See
+      # technical-documentation/architecture/transcription-and-captions.md, and
+      # technical-documentation/engineering/release-and-secrets.md for the run.
+      - name: Stage whisper-stt binaries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # win32-x64 for BOTH arches, deliberately: build-whisper-stt.yml produces no
+        # arm64 helper yet (scripts/build-whisper-stt.sh can build one natively on ARM,
+        # but no workflow runs it), so an arch-parameterised tag would fail the arm64 job.
+        # `candidateBinaryPaths` falls back to the win32-x64 directory on Windows on
+        # ARM, where the x64 helper runs under emulation — verified on a Snapdragon X
+        # Elite, Vulkan on the Adreno included. Point this at win32-arm64 the moment a
+        # native helper exists; the resolver already prefers it.
+        run: GITHUB_REPOSITORY=getopenscreen/openscreen bash scripts/stage-whisper-stt.sh win32-x64
+
+      - name: Build Windows app (x64)
+        if: matrix.arch == 'x64'
+        run: npm run build:win -- --publish never
+
+      - name: Build Windows app (arm64)
+        if: matrix.arch == 'arm64'
+        run: npm run build:win:arm64 -- --publish never
+
+      # electron-builder writes a latest.yml per job that lists only that job's installer, and
+      # both land on the same path in the release — the second would overwrite the first and
+      # serve one arch the other's build. Same problem, same fix as macOS: each job describes
+      # its installer in a JSON sidecar and publish-release folds both into ONE latest.yml.
+      # latest.yml is still required here: it proves electron-builder's publish config
+      # produced a feed at all.
+      - name: Describe the installer for the update feed
+        shell: bash
+        run: |
+          test -f "$(find release -name latest.yml | head -1)" \
+            || { echo "::error::latest.yml missing — electron-updater has no feed to read"; exit 1; }
+          EXE="$(find release -name 'Openscreen.Setup.*-${{ matrix.arch }}.exe' | head -1)"
+          test -f "$EXE" \
+            || { echo "::error::no ${{ matrix.arch }} installer under release/"; exit 1; }
+          VERSION="$(node -p "require('./package.json').version")"
+          node scripts/mac-update-feed.mjs describe "$EXE" "$VERSION" \
+            "$(dirname "$EXE")/update-info-win-${{ matrix.arch }}.json"
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: openscreen-windows-${{ matrix.arch }}
+          # The sidecar becomes latest.yml in publish-release; the .blockmap is what lets
+          # electron-updater download a delta instead of the full ~243 MB installer.
+          path: |
+            release/**/Openscreen.Setup.*.exe
+            release/**/Openscreen.Setup.*.exe.blockmap
+            release/**/update-info-win-*.json
+          if-no-files-found: error
+          retention-days: 30
+
+      # `if-no-files-found: error` evaluates the UNION of the globs above, so a dead pattern
+      # among live ones never fails — that is exactly how the *.zsync glob rotted unnoticed on
+      # the Linux job. Assert the blockmap specifically.
+      - name: Verify the blockmap was produced
+        shell: bash
+        run: |
+          test -f "$(find release -name 'Openscreen.Setup.*.exe.blockmap' | head -1)" \
+            || { echo "::error::blockmap missing — differential updates would silently degrade"; exit 1; }
+
+
+  windows-install:
+    needs: build-windows
+    if: ${{ always() && !cancelled() }}
+    name: Fresh Windows ${{ matrix.arch }} NSIS install and smoke
+    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2025' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - uses: actions/download-artifact@v8
+        with:
+          name: openscreen-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/openscreen-installer
+      - name: Install silently and run the installed application
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem "$env:RUNNER_TEMP/openscreen-installer" -Recurse -Filter 'Openscreen.Setup.*.exe' | Select-Object -First 1
+          if (!$installer) { throw 'Missing installer artifact' }
+          $target = Join-Path $env:RUNNER_TEMP 'installed-openscreen'
+          $process = Start-Process -WindowStyle Hidden -FilePath $installer.FullName -ArgumentList "/S /D=$target" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "NSIS exit code $($process.ExitCode)" }
+          $roots = @($target)
+          $uninstallKeys = @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*')
+          $registration = Get-ItemProperty $uninstallKeys -ErrorAction SilentlyContinue | Where-Object DisplayName -Match '^OpenScreen\b'
+          $roots += @($registration | Select-Object -ExpandProperty InstallLocation -ErrorAction SilentlyContinue)
+          foreach ($base in @((Join-Path $env:LOCALAPPDATA 'Programs'), $env:ProgramFiles)) {
+            $roots += @(Get-ChildItem $base -Directory -Filter 'OpenScreen*' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+          }
+          $installed = $null
+          foreach ($root in $roots | Where-Object { $_ } | Select-Object -Unique) {
+            $candidate = Join-Path $root 'Openscreen.exe'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $installed = $candidate; break }
+          }
+          if (!$installed) { throw "Missing installed executable. Checked $($roots -join ', ')" }
+          Write-Host "Installed executable: $installed"
+          $ffmpeg = (Get-ChildItem (Join-Path (Split-Path $installed) 'resources') -Recurse -Filter 'ffmpeg-shared.exe' | Select-Object -First 1).FullName
+          if (!$ffmpeg) { throw 'Missing installed FFmpeg' }
+          "OPENSCREEN_QA_PACKAGE_EXE=$installed" >> $env:GITHUB_ENV
+          "OPENSCREEN_QA_FFMPEG=$($ffmpeg.Replace('\', '/'))" >> $env:GITHUB_ENV
+      - name: Prepare synthetic audio with installed FFmpeg
+        shell: bash
+        run: bash scripts/voice-pr-models.sh "$OPENSCREEN_QA_FFMPEG"
+      - name: Exercise the installed application
+        run: node scripts/voice-pr-packaged.cjs
+
+  nix-and-linux-arm:
+    name: Nix ${{ matrix.arch }} package and installed voice engines
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v27
+        with:
+          extra_nix_config: experimental-features = nix-command flakes
+      - name: Build the actual Nix package
+        run: nix build .#openscreen -L --max-jobs 2 --cores 2
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Exercise all CPU engines with the sidecars from the Nix package
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=linux-${{ matrix.arch }}
+          sidecars="$(realpath result)/lib/openscreen/electron/native/bin/$tag/voice-treatment"
+          test -x "$sidecars/dpdfnet/bin/sherpa-onnx-offline-denoiser"
+          test -x "$sidecars/sidon/crispasr"
+          mkdir -p "electron/native/bin/$tag"
+          ln -s "$sidecars" "electron/native/bin/$tag/voice-treatment"
+          nix shell --inputs-from . nixpkgs#ffmpeg-headless --command bash -c '
+            export OPENSCREEN_TEST_VOICE_FFMPEG=$(command -v ffmpeg)
+            bash scripts/voice-pr-models.sh "$OPENSCREEN_TEST_VOICE_FFMPEG"
+            export OPENSCREEN_TEST_VOICE_PROFILE="$PWD/scripts/voice-packaged-profile"
+            export OPENSCREEN_TEST_VOICE_RECORDING="$OPENSCREEN_TEST_VOICE_PROFILE/recordings/voice-fixture.mp4"
+            npx vitest run electron/media/voiceTreatment.integration.test.ts'

@@ -1,7 +1,5 @@
 name: Voice treatment macOS packaged preview verification
 on:
-  push:
-    branches: [ci/voice-treatment-pre-pr]
   workflow_dispatch:
 permissions:
   contents: read
