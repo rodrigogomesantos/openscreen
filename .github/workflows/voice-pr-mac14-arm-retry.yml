@@ -1,7 +1,5 @@
 name: Voice treatment macOS 14 Apple Silicon validation
 on:
-  push:
-    branches: [ci/voice-treatment-pre-pr]
   workflow_dispatch:
 permissions:
   contents: read

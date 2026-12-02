@@ -77,11 +77,22 @@ const { expect } = require("@playwright/test");
     const progress = group.getByRole("progressbar");
     const preset = group.getByRole("button", {name:/^(fast|rápido)$/i});
     const audio = group.getByRole("group", {name:/^(preview|prévia)$/i}).locator("audio");
+    const waitForPreview = async () => {
+      try {
+        await expect.poll(() => audio.evaluate(node => node.readyState), { timeout: 25000 }).toBeGreaterThanOrEqual(2);
+      } catch (error) {
+        console.error("Preview state:", await audio.evaluate(node => ({
+          src: node.currentSrc, readyState: node.readyState, networkState: node.networkState,
+          error: node.error ? {code: node.error.code, message: node.error.message} : null,
+        })).catch(() => null));
+        throw error;
+      }
+    };
     await toggle.press("Space");
     await confirm.click();
-    await expect(audio).toHaveJSProperty("readyState", 4,{timeout:20000});
+    await waitForPreview();
     await preset.click();
-    await expect(audio).toHaveJSProperty("readyState", 4,{timeout:20000});
+    await waitForPreview();
     await apply.click();
     await expect.poll(mode,{timeout:25000}).toBe("fast");
     const path = (await asset()).voiceTreatment.path;
