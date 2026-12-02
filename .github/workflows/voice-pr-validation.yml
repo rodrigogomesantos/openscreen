@@ -6,6 +6,9 @@ on:
 permissions:
   contents: read
   actions: read
+concurrency:
+  group: voice-pr-validation
+  cancel-in-progress: true
 jobs:
   build-windows:
     name: Windows ${{ matrix.arch }} installer
@@ -66,7 +69,6 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: getopenscreen/openscreen
         # win32-x64 for BOTH arches, deliberately: build-whisper-stt.yml produces no
         # arm64 helper yet (scripts/build-whisper-stt.sh can build one natively on ARM,
         # but no workflow runs it), so an arch-parameterised tag would fail the arm64 job.
@@ -74,7 +76,7 @@ jobs:
         # ARM, where the x64 helper runs under emulation — verified on a Snapdragon X
         # Elite, Vulkan on the Adreno included. Point this at win32-arm64 the moment a
         # native helper exists; the resolver already prefers it.
-        run: bash scripts/stage-whisper-stt.sh win32-x64
+        run: GITHUB_REPOSITORY=getopenscreen/openscreen bash scripts/stage-whisper-stt.sh win32-x64
 
       - name: Build Windows app (x64)
         if: matrix.arch == 'x64'
@@ -165,8 +167,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: getopenscreen/openscreen
-        run: bash scripts/stage-whisper-stt.sh darwin-${{ matrix.arch }}
+        run: GITHUB_REPOSITORY=getopenscreen/openscreen bash scripts/stage-whisper-stt.sh darwin-${{ matrix.arch }}
 
       - name: Resolve macOS signing
         id: signing
