@@ -1,7 +1,5 @@
 name: Voice treatment Windows x64 final installed retest
 on:
-  push:
-    branches: [ci/voice-treatment-pre-pr]
   workflow_dispatch:
 permissions:
   contents: read

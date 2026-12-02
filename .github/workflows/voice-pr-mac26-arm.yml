@@ -1,0 +1,320 @@
+name: Voice treatment Apple Silicon macOS 26 validation
+on:
+  push:
+    branches: [ci/voice-treatment-pre-pr]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build-macos:
+    name: macOS ${{ matrix.arch }} DMG
+    # Build each arch NATIVELY. `macos-latest` is Apple Silicon, and everything the
+    # 1.8.0 macOS path added keys off the HOST arch: fetch-ffmpeg-macos.mjs configures
+    # with `--arch=${process.arch}`, and build-macos-compositor-addon.mjs installs into
+    # `darwin-${process.arch}` and runs cargo without `--target`. So the x64 job on an
+    # arm64 runner produced arm64 output in darwin-arm64/, and packaging then failed
+    # with "Refusing to package an incomplete macOS payload — looked in darwin-x64".
+    # v1.7.0 shipped an x64 DMG because it had neither the compositor addon nor a
+    # vendored ffmpeg to build; both arrived with 1.8.0 and nobody could see the
+    # breakage while this job sat behind `if: false`.
+    # Running x64 on an Intel runner fixes it without threading a target arch through
+    # ffmpeg's configure, cargo and the output paths — four blind changes on a release
+    # branch, none of them testable without a Mac.
+    runs-on: macos-26
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: ./.github/actions/setup
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Ensure sharp prebuilt
+        run: npm rebuild sharp
+        env:
+          npm_config_build_from_source: "false"
+
+      - name: Stage whisper-stt binaries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: GITHUB_REPOSITORY=getopenscreen/openscreen bash scripts/stage-whisper-stt.sh darwin-${{ matrix.arch }}
+
+      - name: Resolve macOS signing
+        id: signing
+        env:
+          MAC_CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
+          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          MAC_CSC_NAME: ${{ secrets.MAC_CSC_NAME }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          if [[ -n "$MAC_CERTIFICATE_P12" && -n "$MAC_CERTIFICATE_PASSWORD" && -n "$MAC_CSC_NAME" && -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
+            # `CSC_NAME` must name the identity WITHOUT its certificate type.
+            # electron-builder picks the type itself and rejects a qualified name
+            # outright:
+            #
+            #   ⨯ Please remove prefix "Developer ID Application:" from the
+            #     specified name — appropriate certificate will be chosen
+            #     automatically
+            #
+            # It does that at `Package .app bundle`, which sits after the ffmpeg
+            # build and the compositor addon — about twelve minutes in, and only
+            # on macOS. Since the same secret also feeds `codesign --sign` at
+            # `Sign DMG`, the mistake is easy to make: codesign accepts the full
+            # common name, so the qualified form looks right until electron-builder
+            # sees it. The short form satisfies both, because codesign matches on a
+            # substring of the common name.
+            case "$MAC_CSC_NAME" in
+              # Every pattern ends at the colon on purpose, so a company whose
+              # name merely starts with one of these words is not rejected.
+              "Developer ID Application:"*|"Developer ID Installer:"*|"Apple Development:"*|"Apple Distribution:"*|"3rd Party Mac Developer Application:"*|"3rd Party Mac Developer Installer:"*)
+                echo "::error::MAC_CSC_NAME carries a certificate-type prefix. Set it to the identity name alone, e.g. 'Jane Doe (AB12CD34EF)' rather than 'Developer ID Application: Jane Doe (AB12CD34EF)'. Read it from: security find-identity -v -p codesigning"
+                exit 1
+                ;;
+            esac
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Import code signing certificate
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          MAC_CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
+          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          echo "$MAC_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" \
+            -k "$KEYCHAIN_PATH" \
+            -P "$MAC_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+          rm -f "$RUNNER_TEMP/certificate.p12"
+
+      - name: Build Vite + Electron
+        run: npx tsc && npx vite build
+
+      - name: Build native macOS helpers
+        run: npm run build:native:mac
+        env:
+          OPENSCREEN_MAC_HELPER_ARCHS: ${{ matrix.arch }}
+
+      # The two steps below are what `npm run build:mac` does and this job did not.
+      # Windows gets them for free because its job just runs `npm run build:win`,
+      # which chains fetch:ffmpeg + build:native:compositor; macOS spells its steps
+      # out (it needs `--dir` plus a hand-rolled DMG and signing) and drifted. The
+      # result was a .app with no compositor addon — preview and export dead in the
+      # installed app, silently. `scripts/before-pack.cjs` now refuses to package
+      # that, so this is also what keeps the job from failing at the pack step.
+      - name: Cache LGPL ffmpeg tree
+        uses: actions/cache@v6
+        with:
+          # fetch-ffmpeg-macos.mjs BUILDS ffmpeg from source (~5 min): BtbN ships no
+          # macOS target and every circulating macOS build is GPL, which would
+          # relicense this MIT app. The script pins the release and checksums it, so
+          # keying on the script itself busts the cache when the pin moves.
+          path: crates/thirdparty
+          key: ffmpeg-macos-${{ matrix.arch }}-${{ hashFiles('scripts/fetch-ffmpeg-macos.mjs') }}
+
+      - name: Vendor LGPL ffmpeg
+        run: npm run fetch:ffmpeg:mac
+
+      - name: Stage voice treatment engines
+        run: npm run fetch:voice-treatment -- darwin-${{ matrix.arch }}
+
+      - name: Cache cargo + compositor build tree
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            crates/target
+          key: cargo-macos-${{ matrix.arch }}-${{ hashFiles('crates/Cargo.lock') }}
+          restore-keys: |
+            cargo-macos-${{ matrix.arch }}-
+
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --target ${{ matrix.arch == 'x64' && 'x86_64' || 'aarch64' }}-apple-darwin
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build Metal compositor addon
+        run: npm run build:native:compositor:mac
+
+      # Third step this job has to spell out, same reason as the two above: it is in
+      # `npm run build:mac`, which this job does not run — it needs `--dir` plus a
+      # hand-rolled DMG. Windows and Linux get it free from `build:win` / `build:linux`.
+      # Unlike the compositor addon, a missing ONNX Runtime does not fail the pack: the
+      # camera-background control just does nothing, on every shipped Mac, with nothing
+      # in CI raising a word. No-ops on x64 — upstream publishes no osx-x64 asset, so the
+      # script says so and exits 0 rather than failing that build.
+      - name: Stage ONNX Runtime
+        run: npm run fetch:onnxruntime
+
+      # Fourth step spelled out for the same reason: `build:mac`, `build:win` and
+      # `build:linux` chain it before electron-builder. It writes the licence texts of the
+      # bundled npm packages and of the crates in the addon; scripts/before-pack.cjs
+      # refuses to package without them.
+      - name: Generate third-party licences
+        run: npm run licenses:generate
+
+      - name: Package .app bundle
+        run: npx electron-builder --mac --${{ matrix.arch }} --dir --publish never
+        env:
+          CSC_NAME: ${{ secrets.MAC_CSC_NAME }}
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ steps.signing.outputs.enabled == 'true' && 'true' || 'false' }}
+
+      - name: Get version
+        id: version
+        run: |
+          VERSION="$(node -e "console.log(require('./package.json').version)")"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      # `--${{ matrix.arch }}` above does NOT restrict the architecture: the
+      # `arch` list in electron-builder.json5's `mac.target` names both x64 and
+      # arm64 and the config wins, so BOTH bundles are produced in every job —
+      # x64 in release/<ver>/mac/, arm64 in release/<ver>/mac-arm64/. The old
+      # `find release/<ver> ... | head -n1` took whichever came first in
+      # directory order (x64, in practice), so the arm64 job could package the
+      # x64 bundle into a DMG named `-arm64-`. Nothing downstream compared the
+      # name against the contents, so that would have published silently.
+      - name: Find .app bundle
+        id: find_app
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          if [[ "${{ matrix.arch }}" == "arm64" ]]; then ARCH_DIR="mac-arm64"; else ARCH_DIR="mac"; fi
+          APP_BUNDLE="$(find "release/${VERSION}/${ARCH_DIR}" -maxdepth 2 -name "*.app" -type d | head -n1)"
+          if [[ -z "$APP_BUNDLE" ]]; then
+            echo "::error::No .app bundle found in release/${VERSION}/${ARCH_DIR}/"
+            find "release/${VERSION}" -maxdepth 4 -print || true
+            exit 1
+          fi
+          echo "app_bundle=$APP_BUNDLE" >> "$GITHUB_OUTPUT"
+
+      # The guard for the above: refuse to build a DMG whose name would not
+      # match its contents. An Intel bundle on an Apple Silicon Mac runs under
+      # Rosetta 2 — compositor, encoder and whisper all translated — which is
+      # slow enough to be unusable, so a mislabelled DMG is a real user harm.
+      - name: Verify .app architecture matches the job
+        run: |
+          BIN="${{ steps.find_app.outputs.app_bundle }}/Contents/MacOS/Openscreen"
+          if [[ "${{ matrix.arch }}" == "arm64" ]]; then EXPECTED="arm64"; else EXPECTED="x86_64"; fi
+          ACTUAL="$(lipo -archs "$BIN")"
+          echo "job arch=${{ matrix.arch }}  expected=${EXPECTED}  actual=${ACTUAL}"
+          if [[ " ${ACTUAL} " != *" ${EXPECTED} "* ]]; then
+            echo "::error::The ${{ matrix.arch }} job produced a '${ACTUAL}' bundle — refusing to publish a mislabelled DMG"
+            exit 1
+          fi
+
+      # Without it the installed app can never update itself, and nothing else says so: the
+      # probe fails a minute after launch and falls back to the release page (#1431).
+      - name: Verify .app carries app-update.yml
+        run: |
+          FILE="${{ steps.find_app.outputs.app_bundle }}/Contents/Resources/app-update.yml"
+          [[ -f "$FILE" ]] || { echo "::error::${FILE} is missing — scripts/after-pack.cjs did not run"; exit 1; }
+          cat "$FILE"
+
+      # electron-builder used to do this itself. Its macPackager carried a
+      # `noIdentity && fallBackToAdhoc` branch that handed back `Identity("-")`
+      # whenever no certificate was found — mandatory on arm64, where an unsigned
+      # binary will not launch at all. 26.15.3 replaced that path with
+      # `findSigningIdentity`, which returns null instead, and `sign()` leaves on
+      # `return false`. Nothing signs the bundle, and what ships is the bare
+      # linker signature on the Electron binary: `Identifier=Electron`,
+      # `Sealed Resources=none`.
+      #
+      # That is not cosmetic. macOS keys TCC grants to an app's code signature,
+      # so a bundle signed as "Electron" cannot hold one. v1.9.0-rc.1 asked for
+      # Accessibility, the user granted it, `AXIsProcessTrusted()` still returned
+      # false, and the editable-cursor preflight in useScreenRecorder re-opened
+      # the same dialog on every press of record — recording was impossible.
+      #
+      # Signed with the same runtime and entitlements electron-builder applies,
+      # so a locally signed build and a certificate-signed one differ only in the
+      # identity. Both arches on purpose: 26.8.1 only fell back on arm64, which
+      # left Intel DMGs unsigned for their whole existence.
+      - name: Ad-hoc sign the .app
+        if: steps.signing.outputs.enabled != 'true'
+        run: |
+          codesign --force --deep --sign - \
+            --options runtime \
+            --entitlements macos.entitlements \
+            "${{ steps.find_app.outputs.app_bundle }}"
+
+      # UNCONDITIONAL. Gated on `enabled == 'true'`, this step never ran for the
+      # RC builds — the only ones that could be unsigned — so the regression
+      # above shipped with every macOS check in this job green.
+      - name: Verify .app code signature
+        run: |
+          APP="${{ steps.find_app.outputs.app_bundle }}"
+          codesign --verify --deep --strict "$APP"
+
+          # The identifier, not just the structure: `--verify` passes on the bare
+          # linker signature too, so it alone would not have caught this. What
+          # distinguishes a bundle macOS can attach permissions to is that its
+          # signing identifier matches the bundle id.
+          EXPECTED="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")"
+          ACTUAL="$(codesign -dv --verbose=2 "$APP" 2>&1 | sed -n 's/^Identifier=//p')"
+          echo "signature identifier=${ACTUAL}  expected=${EXPECTED}"
+          if [[ "$ACTUAL" != "$EXPECTED" ]]; then
+            echo "::error::The .app is signed as '${ACTUAL}', not '${EXPECTED}' — macOS cannot attach Accessibility or Screen Recording permissions to a bundle whose signature does not carry its own identifier"
+            exit 1
+          fi
+
+      # Squirrel.Mac installs from a ZIP and nothing else — `MacUpdater` looks for one and
+      # throws ERR_UPDATER_ZIP_FILE_NOT_FOUND when the feed offers only a DMG. Built here, from
+      # the same signed bundle the DMG is about to be built from, so the two can never diverge.
+      #
+      # `ditto`, never `zip`: `zip` flattens the symlinks inside Contents/Frameworks and drops
+      # extended attributes, producing an archive whose .app fails signature validation on
+      # arrival — and Squirrel validates the downloaded bundle against the INSTALLED app's
+      # designated requirement before swapping it.
+      #
+      # ponytail: the .app inside this ZIP is signed but not stapled — only the DMG is notarized
+      # today. Squirrel does not check notarization, and a ZIP fetched by the app's own process
+      # carries no com.apple.quarantine, so Gatekeeper never re-scans the swapped bundle.
+      # Notarizing the .app as well would cost a second notarytool round trip per arch; revisit
+      # if Apple ever tightens this.
+      - name: Check bundled voice engines and launch packaged editor
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="${{ steps.find_app.outputs.app_bundle }}"
+          bundle="$app/Contents/Resources"
+          find "$bundle/electron/native" -name 'sherpa-onnx-offline-denoiser' -o -name crispasr
+          exe="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+          ffmpeg="$(find "$bundle" -type f -name ffmpeg | head -1)"
+          test -x "$ffmpeg"
+          bash scripts/voice-pr-models.sh "$ffmpeg"
+          OPENSCREEN_QA_PACKAGE_EXE="$exe" node scripts/voice-pr-packaged.cjs
+      - name: Build and check the DMG container
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="${{ steps.find_app.outputs.app_bundle }}"
+          image="$RUNNER_TEMP/openscreen-voice-apple-silicon.dmg"
+          hdiutil create -ov -format UDZO -srcfolder "$app" "$image"
+          hdiutil verify "$image"
