@@ -6,7 +6,12 @@ curl -fLsS --retry 4 -o "$profile/models/dpdfnet/dpdfnet2_48khz_hr.onnx" "https:
 if [[ "$(node -p 'process.platform + process.arch')" != win32arm64 ]]; then
   curl -fLsS --retry 4 -o "$profile/models/sidon/sidon-v0.1-q8_0.gguf" "https://huggingface.co/cstr/Sidon-GGUF/resolve/c4003fa18e69df2b7baa5aa6c7d32c2d6b47da5b/sidon-v0.1-q8_0.gguf"
 fi
+video_encoder=(mpeg4)
+case "$(node -p process.platform)" in
+  win32) video_encoder=(libopenh264) ;;
+  darwin) video_encoder=(h264_videotoolbox -allow_sw 1) ;;
+esac
 "$1" -hide_banner -loglevel error -y \
   -f lavfi -i 'color=c=gray:s=640x360:r=24' \
   -f lavfi -i 'sine=frequency=240:sample_rate=48000' \
-  -t 9 -c:v mpeg4 -c:a aac "$profile/recordings/voice-fixture.mp4"
+  -t 9 -c:v "${video_encoder[@]}" -c:a aac "$profile/recordings/voice-fixture.mp4"

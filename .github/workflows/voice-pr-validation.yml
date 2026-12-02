@@ -2,6 +2,7 @@ name: Voice treatment pre-PR validation
 on:
   push:
     branches: [ci/voice-treatment-pre-pr]
+  workflow_dispatch:
 permissions:
   contents: read
   actions: read
@@ -460,7 +461,7 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "NSIS exit code $($process.ExitCode)" }
           $env:OPENSCREEN_QA_PACKAGE_EXE = "$target/Openscreen.exe"
           if (!(Test-Path $env:OPENSCREEN_QA_PACKAGE_EXE)) { throw 'Missing installed executable' }
-          $ffmpeg = (Get-ChildItem "$target/resources" -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1).FullName
+          $ffmpeg = (Get-ChildItem "$target/resources" -Recurse -Filter 'ffmpeg-shared.exe' | Select-Object -First 1).FullName
           if (!$ffmpeg) { throw 'Missing installed FFmpeg' }
           bash scripts/voice-pr-models.sh ($ffmpeg.Replace('\', '/'))
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
