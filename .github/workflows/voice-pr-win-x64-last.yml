@@ -1,0 +1,61 @@
+name: Voice treatment Windows x64 final installed retest
+on:
+  push:
+    branches: [ci/voice-treatment-pre-pr]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows-install:
+    name: Fresh Windows ${{ matrix.arch }} NSIS install and smoke
+    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2025' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - uses: actions/download-artifact@v8
+        with:
+          name: openscreen-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/openscreen-installer
+          run-id: 46958141458
+          github-token: ${{ github.token }}
+      - name: Install silently and run the installed application
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem "$env:RUNNER_TEMP/openscreen-installer" -Recurse -Filter 'Openscreen.Setup.*.exe' | Select-Object -First 1
+          if (!$installer) { throw 'Missing installer artifact' }
+          $target = Join-Path $env:RUNNER_TEMP 'installed-openscreen'
+          $process = Start-Process -WindowStyle Hidden -FilePath $installer.FullName -ArgumentList "/S /D=$target" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "NSIS exit code $($process.ExitCode)" }
+          $roots = @($target)
+          $uninstallKeys = @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*')
+          $registration = Get-ItemProperty $uninstallKeys -ErrorAction SilentlyContinue | Where-Object DisplayName -Match '^OpenScreen\b'
+          $roots += @($registration | Select-Object -ExpandProperty InstallLocation -ErrorAction SilentlyContinue)
+          foreach ($base in @((Join-Path $env:LOCALAPPDATA 'Programs'), $env:ProgramFiles)) {
+            $roots += @(Get-ChildItem $base -Directory -Filter 'OpenScreen*' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+          }
+          $installed = $null
+          foreach ($root in $roots | Where-Object { $_ } | Select-Object -Unique) {
+            $candidate = Join-Path $root 'Openscreen.exe'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $installed = $candidate; break }
+          }
+          if (!$installed) { throw "Missing installed executable. Checked $($roots -join ', ')" }
+          Write-Host "Installed executable: $installed"
+          $ffmpeg = (Get-ChildItem (Join-Path (Split-Path $installed) 'resources') -Recurse -Filter 'ffmpeg-shared.exe' | Select-Object -First 1).FullName
+          if (!$ffmpeg) { throw 'Missing installed FFmpeg' }
+          "OPENSCREEN_QA_PACKAGE_EXE=$installed" >> $env:GITHUB_ENV
+          "OPENSCREEN_QA_FFMPEG=$($ffmpeg.Replace('\', '/'))" >> $env:GITHUB_ENV
+      - name: Prepare synthetic audio with installed FFmpeg
+        shell: bash
+        run: bash scripts/voice-pr-models.sh "$OPENSCREEN_QA_FFMPEG"
+      - name: Exercise the installed application
+        run: node scripts/voice-pr-packaged.cjs
