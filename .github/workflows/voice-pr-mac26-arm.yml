@@ -8,18 +8,26 @@ permissions:
   actions: read
 jobs:
   fixture:
-    runs-on: ubuntu-24.04
+    runs-on: windows-2025
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - name: Stage the same pinned FFmpeg used for the local Windows capture
+        run: npm run fetch:ffmpeg
       - name: Prepare the shared AirPods Pro 3 fixture
         shell: bash
         run: |
           set -euo pipefail
-          command -v ffmpeg || { sudo apt-get update && sudo apt-get install -y ffmpeg; }
           mkdir -p fixture
           curl -fLsS --retry 4 'https://www.soundguys.com/wp-content/uploads/2025/09/Apple_AirPods_Pro_3-ideal.mp3' -o "$RUNNER_TEMP/airpods.mp3"
           echo "1e5b45a4b2a9c3cb32ded082112e76de36e600eb0c34ad6f52b95bf064dc168e  $RUNNER_TEMP/airpods.mp3" | sha256sum --check
-          ffmpeg -nostdin -v error -i "$RUNNER_TEMP/airpods.mp3" -t 16 -ac 1 -ar 48000 -c:a pcm_s16le -fflags +bitexact fixture/original.wav
+          ./electron/native/bin/win32-x64/ffmpeg-shared.exe -nostdin -v error -i "$RUNNER_TEMP/airpods.mp3" -t 16 -ac 1 -ar 48000 -c:a pcm_s16le -fflags +bitexact fixture/original.wav
           cd fixture
+          echo '04ad6832ddaa5f44e6a9c56dc3cfa8018aa1930f1c8929b41df4a43a046e43bf  original.wav' | sha256sum --check
           sha256sum original.wav | cut -d ' ' -f1 > sha256.txt
       - uses: actions/upload-artifact@v7
         with:
