@@ -1,0 +1,93 @@
+name: Sidon Windows and Apple Silicon audio comparison
+on:
+  push:
+    branches: [ci/sidon-cross-platform-audio]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Prepare the shared AirPods Pro 3 fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v ffmpeg || { sudo apt-get update && sudo apt-get install -y ffmpeg; }
+          mkdir -p fixture
+          curl -fLsS --retry 4 'https://www.soundguys.com/wp-content/uploads/2025/09/Apple_AirPods_Pro_3-ideal.mp3' -o "$RUNNER_TEMP/airpods.mp3"
+          ffmpeg -nostdin -v error -i "$RUNNER_TEMP/airpods.mp3" -t 16 -ac 1 -ar 48000 -c:a pcm_s16le -fflags +bitexact fixture/original.wav
+          cd fixture
+          sha256sum original.wav | cut -d ' ' -f1 > sha256.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sidon-shared-wav
+          path: fixture/
+          if-no-files-found: error
+          retention-days: 3
+  compare:
+    needs: fixture
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: mac
+            runner: macos-26
+            platform: darwin-arm64
+            ffmpeg: crates/thirdparty/ffmpeg-n8.1.2-macos64-lgpl-shared/bin/ffmpeg
+          - label: windows
+            runner: windows-2025
+            platform: win32-x64
+            ffmpeg: electron/native/bin/win32-x64/ffmpeg-shared.exe
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@v8
+        with:
+          name: sidon-shared-wav
+          path: qa-fixture
+      - name: Install dependencies for the production audio code
+        run: npm ci --no-audit --no-fund
+      - name: Reuse the macOS FFmpeg build
+        if: runner.os == 'macOS'
+        uses: actions/cache@v6
+        with:
+          path: |
+            crates/thirdparty/ffmpeg-n8.1.2-macos64-lgpl-shared
+            electron/native/bin/darwin-arm64/ffmpeg
+            electron/native/bin/darwin-arm64/ffprobe
+          key: ffmpeg-macos-arm64-${{ hashFiles('scripts/fetch-ffmpeg-macos.mjs') }}
+      - name: Stage the macOS runtime
+        if: runner.os == 'macOS'
+        run: npm run fetch:ffmpeg:mac
+      - name: Stage the Windows and MSVC runtimes
+        if: runner.os == 'Windows'
+        run: |
+          npm run fetch:ffmpeg
+          npm run stage:vcomp
+      - name: Stage the app's pinned audio engines
+        run: npm run fetch:voice-treatment -- ${{ matrix.platform }}
+      - name: Download Sidon Q8
+        run: |
+          mkdir -p qa-profile/models/voice-treatment
+          curl -fLsS --retry 4 'https://huggingface.co/cstr/Sidon-GGUF/resolve/c4003fa18e69df2b7baa5aa6c7d32c2d6b47da5b/sidon-v0.1-q8_0.gguf' -o qa-profile/models/voice-treatment/sidon-v0.1-q8_0.gguf
+      - name: Produce direct, preview and Apply WAVs
+        env:
+          VOICE_QA_FFMPEG: ${{ matrix.ffmpeg }}
+          VOICE_QA_PLATFORM: ${{ matrix.platform }}
+        run: npm exec -- vitest run electron/media/sidon-cross-platform-qa.test.ts
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sidon-comparison-${{ matrix.label }}
+          path: qa-result/
+          if-no-files-found: error
+          retention-days: 3
